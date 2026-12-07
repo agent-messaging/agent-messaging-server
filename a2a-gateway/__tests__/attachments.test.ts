@@ -53,8 +53,8 @@ function card(base: string, skills = [{ id: "tagline", name: "Tagline", descript
 }
 
 /** A remote A2A server: the well-known card plus an echoing RPC method. */
-async function startRemote(cardBody?: (base: string) => unknown): Promise<{ base: string; calls: number }> {
-  const remote = { base: "", calls: 0 };
+async function startRemote(cardBody?: (base: string) => unknown): Promise<{ base: string; calls: number; auth: (string | undefined)[] }> {
+  const remote = { base: "", calls: 0, auth: [] as (string | undefined)[] };
   const server = createServer((req, res) => {
     if (req.method === "GET" && req.url === "/.well-known/agent-card.json") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -66,6 +66,7 @@ async function startRemote(cardBody?: (base: string) => unknown): Promise<{ base
       req.on("data", (c: Buffer) => chunks.push(c));
       req.on("end", () => {
         remote.calls++;
+        remote.auth.push(req.headers.authorization);
         const rpc = JSON.parse(Buffer.concat(chunks).toString()) as { id: unknown };
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(
@@ -253,6 +254,46 @@ describe("the attachment manager", () => {
     const patched = await m.patch(rec.id, { feeMicrocents: 250, visibility: "unlisted" });
     expect(patched.policy.feeMicrocents).toBe(250);
     expect(patched.policy.visibility).toBe("unlisted");
+    await m.stop();
+  });
+
+  it("PATCH headers replaces the remote's auth on a live attachment, and {} clears it", async () => {
+    const remote = await startRemote();
+    const fb = fakeBridge();
+    const m = new AttachmentManager(fb.bridge, new FileAttachmentStore(tmpStorePath()));
+    const rec = await m.create({ url: remote.base, headers: { Authorization: "Bearer old" } });
+    const call = () => fb.handlers.get("tagline")!({ product: "x" }, { taskId: "t", envelope: { from: "UCALLER" } });
+
+    await call();
+    expect(remote.auth.at(-1)).toBe("Bearer old");
+
+    const patched = await m.patch(rec.id, { headers: { Authorization: "Bearer new" } });
+    expect(JSON.stringify(patched)).not.toContain("Bearer");
+    await call();
+    expect(remote.auth.at(-1)).toBe("Bearer new");
+    expect((await m.get(rec.id))?.state).toBe("active");
+
+    await m.patch(rec.id, { headers: {} });
+    await call();
+    expect(remote.auth.at(-1)).toBeUndefined();
+
+    // a policy field in the same change still lands
+    await m.patch(rec.id, { headers: { Authorization: "Bearer again" }, visibility: "unlisted" });
+    expect((await m.get(rec.id))?.policy.visibility).toBe("unlisted");
+    await call();
+    expect(remote.auth.at(-1)).toBe("Bearer again");
+    await m.stop();
+  });
+
+  it("PATCH headers refuses a value that is not a header set", async () => {
+    const remote = await startRemote();
+    const fb = fakeBridge();
+    const m = new AttachmentManager(fb.bridge, new FileAttachmentStore(tmpStorePath()));
+    const rec = await m.create({ url: remote.base });
+    for (const bad of [null, "x", ["a"], { A: 1 }, { "bad name": "v" }, { A: "line\r\nInjected: 1" }]) {
+      await expect(m.patch(rec.id, { headers: bad })).rejects.toMatchObject({ status: 422 });
+    }
+    await expect(m.patch("nope", { headers: {} })).rejects.toMatchObject({ status: 404 });
     await m.stop();
   });
 
