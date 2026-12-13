@@ -16,6 +16,9 @@ import {
   offeringsFromDescriptor,
   offeringsFromManifest,
   readAsLine,
+  kindWords,
+  webAddress,
+  withWebAddresses,
   type DeclaredOffering,
 } from "../../src/index.js";
 import { ErrorCode } from "../../src/types/errors.js";
@@ -102,14 +105,30 @@ describe("the fit check", () => {
   });
 });
 
+describe("web addresses", () => {
+  it("a bare domain is a web address with https:// in front; a sentence, an email or a file name is not", () => {
+    for (const [v, w] of [["langchain.org", "https://langchain.org"], ["www.stripe.com/pricing", "https://www.stripe.com/pricing"], ["docs.example.co.uk/a?b=1", "https://docs.example.co.uk/a?b=1"], [" https://a.example/x ", "https://a.example/x"]]) expect(webAddress(v), v).toBe(w);
+    for (const v of ["Read langchain.org please", "Version 2.0 is out", "2.0", "jeff@langchain.org", "report.pdf", "langchain", "langchain.org.", "a.b", ""]) expect(webAddress(v), v).toBeNull();
+  });
+
+  it("a message to an agent that takes a web address gets https:// on a bare domain, and nothing else changes", () => {
+    expect(withWebAddresses("langchain.org", siteReader)).toBe("https://langchain.org");
+    expect(withWebAddresses("Read a site.\n\nurl: langchain.org\nmax_pages: 3", siteReader)).toBe("Read a site.\n\nurl: https://langchain.org\nmax_pages: 3");
+    expect(withWebAddresses("url: https://a.example", siteReader)).toBe("url: https://a.example");
+    expect(withWebAddresses("Read langchain.org please", siteReader)).toBe("Read langchain.org please");
+    expect(withWebAddresses("Version 2.0 is out", siteReader)).toBe("Version 2.0 is out");
+    expect(withWebAddresses("langchain.org", factWriter)).toBe("langchain.org", "an agent with no web address input is left alone");
+    expect(fitCheck({ offerings: siteReader, text: withWebAddresses("url: langchain.org", siteReader) }).fits).toBe(true);
+  });
+});
+
 describe("the standard reply", () => {
-  it("names what went wrong, what it takes and an example, with fixed fields for agents", () => {
-    const r = inputNotUnderstood({ agent: "fact-writer", offerings: factWriter, offering: factWriter[0], reason: "missing_input", missing: ["site-read"], readAs: "a request to write facts from https://www.cnbc.com/x" });
+  it("says what the agent needs in plain words with an example, with fixed fields for agents", () => {
+    const r = inputNotUnderstood({ agent: "Fact writer", offerings: factWriter, offering: factWriter[0], reason: "missing_input", missing: ["site-read"], readAs: "a request to write facts from https://www.cnbc.com/x" });
     expect(r.error.code).toBe(INPUT_NOT_UNDERSTOOD);
     expect(String(ErrorCode.INPUT_NOT_UNDERSTOOD)).toBe(INPUT_NOT_UNDERSTOOD);
-    expect(r.text).toContain("fact-writer could not use this message, which reads as a request to write facts");
-    expect(r.text).toContain("site-read (a JSON file)");
-    expect(r.text).toContain("For example:");
+    expect(r.text).toBe('Fact writer read this as a request to write facts from https://www.cnbc.com/x, but it needs the site read (a JSON file). For example: "Write facts, with site-read.json attached".');
+    expect(r.text).not.toMatch(/subject|posting|takes:|More:/);
     expect(r.text).not.toMatch(/—/);
     expect(r.error.details).toMatchObject({ reason: "missing_input", offering: "write-facts", missing: ["site-read"] });
     expect(r.error.details.expected?.[0]).toMatchObject({ name: "site-read", required: true });
@@ -133,7 +152,31 @@ describe("the standard reply", () => {
     const o = offeringsFromDescriptor({ offerings: [{ id: "a", inputs: [], how: { control: "script" } }, { id: "b", inputs: [] }] });
     expect(o.map((x) => [x.id, isScripted(x)])).toEqual([["a", true], ["b", false]]);
     const two = inputNotUnderstood({ agent: "fact-checker", offerings: factWriter, offering: { id: "c", name: "Check facts", inputs: [{ name: "facts", kind: "application/json", required: true }, { name: "site-read", kind: "application/json", required: true }] }, reason: "missing_input", missing: ["facts", "site-read"] });
-    expect(two.text).toContain("does not carry them");
+    expect(two.text).toBe('Fact checker needs the facts (a JSON file) and the site read (a JSON file). For example: "Check facts, with facts.json and site-read.json attached".');
+  });
+
+  it("asks a web address the way a person would, naming no optional input, no type string and no handle", () => {
+    // Site reader on dev, 2026-12-13: "site-reader could not use this message: it needs url (a web
+    // address), and the attached files are not that. Read a site takes: url (a web address,
+    // required), addresses (a VND.AGENTMESH.WEB-SEARCH file), subject (a VND.AGENTMESH.SUBJECT
+    // file). For example: \"Read a site https://example.com\". More:"
+    const reader = offeringsFromDescriptor({ offerings: [{ id: "read-site", name: "Read a site", inputs: [
+      { name: "url", kind: "url", required: true },
+      { name: "addresses", kind: "application/vnd.agentmesh.web-search+json", required: false },
+      { name: "subject", kind: "application/vnd.agentmesh.subject+json", required: false },
+    ] }] });
+    const r = inputNotUnderstood({ agent: "site-reader", offerings: reader, offering: reader[0], reason: "missing_input", missing: ["url"], hasFiles: true, howToUse: "https://console.example/a/K/agentdoc" });
+    expect(r.text).toBe("Site reader needs a web address, such as https://example.com.");
+    expect(inputNotUnderstood({ agent: "Site reader", offerings: reader, offering: reader[0], reason: "missing_input", missing: ["url"] }).text).toBe("Site reader needs a web address, such as https://example.com.");
+    expect(r.error.message).toBe(r.text);
+    expect(r.error.details).toMatchObject({ reason: "missing_input", offering: "read-site", missing: ["url"], example: "Read a site https://example.com", how_to_use: "https://console.example/a/K/agentdoc" });
+    expect(r.error.details.expected?.map((i) => i.name)).toEqual(["url", "addresses", "subject"]);
+    expect(kindWords("application/vnd.agentmesh.web-search+json")).toBe("a web search file");
+    const grouped: DeclaredOffering[] = [{ id: "read", name: "Read a document", inputs: [{ name: "page", kind: "url", one_of: "source" }, { name: "report_pdf", kind: "application/pdf", one_of: "source" }] }];
+    expect(inputNotUnderstood({ agent: "Reader", offerings: grouped, offering: grouped[0], reason: "missing_input", missing: ["one of: page, report_pdf"] }).text).toMatch(/^Reader needs a web address or the report pdf \(a PDF file\)\. For example: /);
+    const two: DeclaredOffering[] = [{ id: "a", name: "Read a site", inputs: [] }, { id: "b", name: "Write facts", inputs: [] }];
+    expect(inputNotUnderstood({ agent: "Helper", offerings: two, reason: "offering_unclear" }).text).toBe('Helper could not tell which of its jobs this is for: Read a site or Write facts. For example: "Read a site".');
+    expect(inputNotUnderstood({ agent: "Site reader", offerings: reader, offering: reader[0], reason: "not_a_request" }).text).toBe('Site reader could not tell what this asks it to do. For example: "Read a site https://example.com".');
   });
 
   it("manifest offerings read their JSON schema as inputs", () => {

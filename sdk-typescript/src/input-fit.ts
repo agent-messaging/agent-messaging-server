@@ -73,6 +73,46 @@ const TEXT_KINDS = new Set(["text", "document", "identifier"]);
 const URL_RE = /\bhttps?:\/\/[^\s<>"')\]]+/i;
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
+
+// A bare domain as people type one: one token, name.tld with any subdomains,
+// a port and a path or query, a top-level domain of two or more letters.
+// "langchain.org" and "docs.example.co.uk/a?b=1" are; "Version 2.0 is out",
+// "jeff@langchain.org" and "report.pdf" are not.
+const BARE_DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::\d{1,5})?(?:[/?#]\S*)?$/i;
+const FILE_ENDING = /\.(?:pdf|txt|docx?|xlsx?|pptx?|csv|json|md|png|jpe?g|gif|svg|webp|mp3|mp4|mov|wav|zip|html?|js|ts|py)$/i;
+
+/** The web address a value is, with https:// put in front of a bare domain
+ *  ("langchain.org"); null when it is not one address and nothing else. */
+export function webAddress(value: unknown): string | null {
+  const t = str(value).trim();
+  if (/^https?:\/\/\S+$/i.test(t)) return t;
+  if (!BARE_DOMAIN.test(t)) return null;
+  if (!/[:/?#]/.test(t) && FILE_ENDING.test(t)) return null;
+  return `https://${t}`;
+}
+
+/**
+ * A message with its bare domains made web addresses, for an agent that
+ * declares a web address input: a message that is one bare domain and
+ * nothing else, and a line `<url input>: <bare domain>`, get https:// in
+ * front, so the agent never gets a bare domain where it expects an address.
+ * Anything else is left exactly as it was.
+ */
+export function withWebAddresses(text: string, offerings: DeclaredOffering[]): string {
+  const names = new Set(offerings.flatMap((o) => (o.inputs ?? []).filter((i) => i.kind === "url").map((i) => i.name.toLowerCase())));
+  if (!names.size || typeof text !== "string") return text;
+  const whole = text.trim();
+  if (whole && !/\s/.test(whole) && !/^https?:/i.test(whole)) {
+    const w = webAddress(whole);
+    if (w) return text.replace(whole, w);
+  }
+  return text.split(/(\r?\n)/).map((line) => {
+    const m = /^(\s*)([A-Za-z0-9_.-]+)(\s*:\s*)(\S+)(\s*)$/.exec(line);
+    if (!m || !names.has(m[2].toLowerCase()) || /^https?:/i.test(m[4])) return line;
+    const w = webAddress(m[4]);
+    return w ? `${m[1]}${m[2]}${m[3]}${w}${m[5]}` : line;
+  }).join("");
+}
 const oneLine = (s: string, max = 300): string => {
   const t = s.replace(/\s+/g, " ").trim();
   return t.length > max ? `${t.slice(0, max - 1)}…` : t;
@@ -327,6 +367,12 @@ export function kindWords(kind: string): string {
   if (kind === "application/json") return "a JSON file";
   const m = /^([a-z]+)\/([a-z0-9.+-]+)$/.exec(kind);
   if (!m) return kind;
+  // A vendor kind (application/vnd.agentmesh.web-search+json) by its own
+  // name, "a web search file", never its type string.
+  if (/^vnd\./i.test(m[2])) {
+    const own = m[2].replace(/\+.*$/, "").split(".").pop()!.replace(/[-_]+/g, " ").trim().toLowerCase();
+    return own ? `a ${own} file` : "a file";
+  }
   const sub = m[2].replace(/^x-/, "").replace(/\+.*$/, "").toUpperCase();
   if (m[1] === "image") return `a ${sub} image`;
   if (m[1] === "audio") return `a ${sub} recording`;
@@ -388,10 +434,43 @@ export interface StandardReply {
   };
 }
 
+const plainName = (s: string): string => s.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim();
+const listOf = (xs: string[], word: "and" | "or"): string => {
+  const u = [...new Set(xs)];
+  return u.length <= 1 ? (u[0] ?? "") : `${u.slice(0, -1).join(", ")} ${word} ${u[u.length - 1]}`;
+};
+
+/** One input the reply asks for, as a person reads it: "a web address", "the
+ *  topic", "the slot map (a JSON file)". */
+function askedFor(i: DeclaredInput): string {
+  if (i.kind === "url") return "a web address";
+  const name = plainName(i.name);
+  if (TEXT_KINDS.has(i.kind) || i.kind === "number") return `the ${name}`;
+  return `the ${name} (${kindWords(i.kind)})`;
+}
+
+/** What is missing, in words: each input asked for, and a group ("one of:
+ *  a, b") as either of its members. */
+function missingWords(o: DeclaredOffering, missing: string[]): string {
+  const inputs = o.inputs ?? [];
+  const one = (n: string): string => {
+    const i = inputs.find((x) => x.name === n);
+    return i ? askedFor(i) : plainName(n);
+  };
+  return listOf(missing.map((m) => {
+    const group = /^one of: (.+)$/.exec(m);
+    return group ? listOf(group[1].split(/,\s*/).map(one), "or") : one(m);
+  }), "and");
+}
+
 /**
  * The standard reply to a message whose input does not fit (SPEC §12.2): one
- * sentence on what went wrong, what the agent accepts, and an example that
- * works, for a person; the same facts as fixed fields, for an agent.
+ * sentence on what the agent needs and an example that works, in plain words,
+ * for a person; the same facts as fixed fields, for an agent. `agent` is the
+ * name a person knows the agent by ("Site reader"), not its handle. The
+ * person's words leave out optional inputs, type strings and the agent's
+ * page (`howToUse`); the fields keep all of it. `hasFiles` is accepted for
+ * callers that pass it and no longer changes the words.
  */
 export function inputNotUnderstood(args: {
   agent: string;
@@ -403,29 +482,26 @@ export function inputNotUnderstood(args: {
   howToUse?: string | null;
   hasFiles?: boolean;
 }): StandardReply {
-  const { agent, offerings } = args;
+  const { offerings } = args;
+  // A handle ("site-reader") reads as the name it stands for ("Site reader").
+  const agent = /^[a-z0-9]+(?:-[a-z0-9]+)+$/.test(args.agent) ? plainName(args.agent).replace(/^./, (c) => c.toUpperCase()) : args.agent;
   const o = args.offering ?? (offerings.length === 1 ? offerings[0] : null);
   const readAs = args.readAs ? oneLine(args.readAs, 240).replace(/[.]$/, "") : null;
   const missing = args.missing ?? [];
-  let why: string;
-  if (args.reason === "offering_unclear" || !o) {
-    why = `it does not say which of its offerings it is for (${offerings.map((x) => x.name || x.id).join(", ")})`;
-  } else if (args.reason === "not_a_request") {
-    why = `it does not read as a request for ${o.name || o.id}`;
-  } else {
-    const needs = missing.map((m) => {
-      const i = (o.inputs ?? []).find((x) => x.name === m);
-      return i ? `${m} (${kindWords(i.kind)})` : m;
-    }).join(" and ");
-    const many = missing.length > 1;
-    why = `it needs ${needs || "an input it declares"}, and ${args.hasFiles ? `the attached files are not ${many ? "those" : "that"}` : `the message does not carry ${many ? "them" : "it"}`}`;
-  }
-  const lead = `${agent} could not use this message${readAs ? `, which reads as ${readAs}` : ""}: ${why}.`;
-  const accepts = o
-    ? ` ${o.name || o.id} takes: ${acceptsList(o)}.`
-    : ` Its offerings: ${offerings.map((x) => `${x.name || x.id} (${acceptsList(x)})`).join("; ")}.`;
   const example = o ? exampleFor(o) : offerings[0] ? exampleFor(offerings[0]) : "";
-  const text = `${lead}${accepts}${example ? ` For example: "${example}".` : ""}${args.howToUse ? ` More: ${args.howToUse}` : ""}`;
+  const forExample = example ? ` For example: "${example}".` : "";
+  let text: string;
+  if (args.reason === "offering_unclear" || !o) {
+    text = `${agent} could not tell which of its jobs this is for: ${listOf(offerings.map((x) => x.name || x.id), "or")}.${forExample}`;
+  } else if (args.reason === "not_a_request") {
+    text = `${agent} could not tell what this asks it to do.${forExample}`;
+  } else {
+    // Only what is missing, in words: an optional input is not named, and no
+    // kind is said by its type string.
+    const needs = missing.length ? missingWords(o, missing) : "more than this message carries";
+    const lead = readAs ? `${agent} read this as ${readAs}, but it needs ${needs}` : `${agent} needs ${needs}`;
+    text = needs === "a web address" ? `${lead}, such as https://example.com.` : `${lead}.${forExample}`;
+  }
   return {
     text,
     error: {

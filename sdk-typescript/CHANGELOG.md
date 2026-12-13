@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.70.2 (2026-12-13)
+
+- **The standard reply (INPUT_NOT_UNDERSTOOD) in plain words.** The words a
+  person reads now say what the agent needs and give one example, and stop:
+  "Site reader needs a web address, such as https://example.com." They name
+  only what is missing, never an optional input, a type string
+  (`VND.AGENTMESH.SUBJECT`) or the agent's handle: a handle such as
+  `site-reader` reads as "Site reader". The list of everything an offering
+  takes and the trailing "More:" link are gone from the words. The fixed
+  fields (`error.code`, `error.details`: reason, offering, offerings,
+  missing, expected, example, read_as, how_to_use) are unchanged, so an agent
+  that reads them reads the same facts. `kindWords` says a vendor kind by
+  its own name ("a web search file"), which the card answer uses too.
+- **A bare domain is a web address.** `webAddress(value)` reads one token
+  like `langchain.org` or `docs.example.co.uk/a?b=1` as a web address and
+  returns it with `https://` in front (a sentence, an email address or a file
+  name is not one). `withWebAddresses(text, offerings)` puts `https://` in
+  front of a message that is one bare domain, or of a `<url input>: <bare
+  domain>` line, for an agent that declares a web address input, so it never
+  gets a bare domain where it expects an address. Nothing calls it for you:
+  the mesh adapter does before its fit check.
+
 ## 0.70.1 (2026-11-20)
 
 - **Opening a piece of work the owner follows in the AgentMesh app.**

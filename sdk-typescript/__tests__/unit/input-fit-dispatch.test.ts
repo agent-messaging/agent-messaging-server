@@ -102,7 +102,7 @@ describe("the input-fit layer in dispatch", () => {
     await vi.waitFor(() => expect(answer(replies)).toBeTruthy());
     const e = answer(replies);
     expect(e.error?.code).toBe("INPUT_NOT_UNDERSTOOD");
-    expect(e.error?.message).toContain("site-reader could not use this message");
+    expect(e.error?.message).toBe("Site reader needs a web address, such as https://example.com.");
     expect((e.error?.details as { missing?: string[] }).missing).toEqual(["url"]);
     expect(((e.payload as RespondPayload).output as { text: string }).text).toBe(e.error?.message);
   });
