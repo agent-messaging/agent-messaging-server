@@ -417,6 +417,8 @@ export {
   kindWords,
   exampleFor,
   inputNotUnderstood,
+  webAddress,
+  withWebAddresses,
   cardText,
   conversionRequest,
   checkConversion,
