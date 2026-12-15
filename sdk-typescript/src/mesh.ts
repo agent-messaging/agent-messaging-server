@@ -219,6 +219,7 @@ import {
   type OpenRoomOptions,
   type JoinRoomOptions,
   type MyRoom,
+  type RoomHistoryPage,
 } from "./rooms.js";
 import {
   putArtifact,
@@ -4939,6 +4940,19 @@ export class AgentMesh {
       typeof descriptorOrToken === "string" ? descriptorFromToken(descriptorOrToken) : descriptorOrToken;
     if (descriptor.privacy === "acl") return Room.joinAcl(this.roomHost(), descriptor, opts);
     return Room.join(this.roomHost(), descriptor, opts);
+  }
+
+  /** One batch of a durable room's record, read as a member without joining
+   *  the room (Room.readHistory): the same entries as `room.history()`, at
+   *  most ROOM_HISTORY_PAGE a call, and nothing sent to the room. A read is
+   *  not a send, so the naming gate does not apply. */
+  roomHistory(
+    descriptorOrToken: RoomDescriptor | string,
+    opts?: { from_seq?: number; limit?: number },
+  ): Promise<RoomHistoryPage> {
+    const descriptor =
+      typeof descriptorOrToken === "string" ? descriptorFromToken(descriptorOrToken) : descriptorOrToken;
+    return Room.readHistory(this.roomHost(), descriptor, opts);
   }
 
   // ─── Heartbeat ───────────────────────────────────────────────────

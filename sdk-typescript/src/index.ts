@@ -158,6 +158,9 @@ export {
   type OpenRoomOptions,
   type JoinRoomOptions,
   type RecordEntry,
+  // The most entries one read of a room's record answers with, and that read's answer.
+  ROOM_HISTORY_PAGE,
+  type RoomHistoryPage,
   type RoomNote,
   type RoomNoteVerdict,
   type RoomNoteSource,

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.70.3 (2026-12-15)
+
+- **Reading a room's record without joining it.**
+  `mesh.roomHistory(descriptorOrToken, { from_seq?, limit? })` (and
+  `Room.readHistory(host, descriptor, opts)`) reads one batch of a durable
+  room's record as a member, with the descriptor alone: the same entries,
+  `next_seq` and `done` as `room.history()`, from one `mesh.rooms.replay`
+  request. Nothing is sent to the room: no scoped credential is minted, no
+  connection is opened and no `join` is posted to the record. A page that
+  only shows a room's backscroll used to join the room to read it, so each
+  read on a fresh connection cost three requests to the mesh's services and
+  wrote a `join` into the record. A sealed room's record needs its key, so a
+  sealed descriptor is refused; join it instead. A read is not a send, so the
+  naming gate does not apply.
+- **`ROOM_HISTORY_PAGE`** (200): the most entries one read of a room's record
+  answers with, the rooms service's page. Ask for more and the answer holds
+  this many, with `done: false` and the `next_seq` to read on from.
+  `room.history()` is unchanged.
+
 ## 0.70.2 (2026-12-13)
 
 - **The standard reply (INPUT_NOT_UNDERSTOOD) in plain words.** The words a
