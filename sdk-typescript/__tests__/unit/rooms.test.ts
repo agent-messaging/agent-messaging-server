@@ -284,6 +284,63 @@ describe("ephemeral room", () => {
     expect(seen).toEqual([{ type: "expel", member: bob, severity: "safety" }]);
   });
 
+  it("announce: false comes back to a room without posting a join; the default still posts one", () => {
+    const { makeHost } = makeBus();
+    const alice = makeHost();
+    const bobKey = nkeys.createUser();
+    const room = Room.open(alice, { name: "standup" });
+    const seenByAlice: RoomMessage[] = [];
+    room.onMessage((m) => seenByAlice.push(m));
+
+    Room.join(makeHost(bobKey), room.token);
+    // The same member on a new connection.
+    const bob = makeHost(bobKey);
+    const back = Room.join(bob, room.token, { announce: false });
+    const seenByBob: RoomMessage[] = [];
+    back.onMessage((m) => seenByBob.push(m));
+    room.say("still here?");
+    back.say("yes");
+
+    // One join, from the first time; the second attach heard and spoke all the same.
+    expect(seenByAlice.map((m) => m.type)).toEqual(["join", "say"]);
+    expect(seenByBob.map((m) => m.type)).toEqual(["say"]);
+    expect(back.members).toContain(bob.agentId);
+  });
+
+  it("announce: false on an acl room asks for its credential and subscribes, and posts no join", async () => {
+    const { makeHost } = makeBus();
+    const aclHost = (h: RoomHost, calls: string[]): RoomHost => {
+      h.serviceRequest = async (subject) => {
+        calls.push(subject);
+        return subject === RoomsServiceSubjects.CREDENTIAL ? { jwt: "jwt", seed: "seed" } : {};
+      };
+      h.openAclTransport = async () => ({
+        publish: (s, d) => h.publish(s, d),
+        subscribe: (s, cb) => h.subscribe(s, cb),
+        close: async () => {},
+      });
+      return h;
+    };
+    const bobCalls: string[] = [];
+    const bobKey = nkeys.createUser();
+    const alice = aclHost(makeHost(), []);
+    const room = await Room.openAcl(alice, { name: "gated" });
+    const seenByAlice: RoomMessage[] = [];
+    room.onMessage((m) => seenByAlice.push(m));
+
+    await Room.joinAcl(aclHost(makeHost(bobKey), bobCalls), room.descriptor);
+    // The same member on a new connection.
+    const back = await Room.joinAcl(aclHost(makeHost(bobKey), bobCalls), room.descriptor, { announce: false });
+    const seenByBob: RoomMessage[] = [];
+    back.onMessage((m) => seenByBob.push(m));
+    room.say("hello again");
+    back.say("hi");
+
+    expect(bobCalls).toEqual([RoomsServiceSubjects.CREDENTIAL, RoomsServiceSubjects.CREDENTIAL]);
+    expect(seenByAlice.map((m) => m.type)).toEqual(["join", "say"]);
+    expect(seenByBob.map((m) => m.type)).toEqual(["say"]);
+  });
+
   it("only the creator can close; members detach on close", () => {
     const { makeHost } = makeBus();
     const alice = makeHost();

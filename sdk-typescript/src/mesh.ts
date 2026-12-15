@@ -4910,8 +4910,9 @@ export class AgentMesh {
   }
 
   /** Join a room from its descriptor or token. Verifies the creator's
-   *  signature before subscribing; posts a signed `join`. Ephemeral/sealed
-   *  joins are synchronous; an acl join is async (it fetches a scoped
+   *  signature before subscribing; posts a signed `join`, unless
+   *  `announce: false` says this member is present already and only coming
+   *  back (JoinRoomOptions.announce). Ephemeral/sealed joins are synchronous; an acl join is async (it fetches a scoped
    *  credential and opens the room-scoped connection), so `await` the result —
    *  awaiting the synchronous cases simply returns the Room. */
   /** Rooms this agent can reach, from the rooms service: acl rooms it has been
