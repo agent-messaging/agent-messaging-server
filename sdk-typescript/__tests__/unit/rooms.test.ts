@@ -3,6 +3,7 @@ import { nkeys } from "nats.ws";
 import type { Subscription } from "nats.ws";
 import {
   Room,
+  ROOM_HISTORY_PAGE,
   RoomsServiceSubjects,
   BoardSubjects,
   ROOM_DESCRIPTOR_SIG_PREFIX,
@@ -597,5 +598,75 @@ describe("notes on a file (EXT-5 §8.4)", () => {
     await expect(room.note(DIGEST, "pass")).rejects.toThrow(/ephemeral/);
     await expect(room.notes()).rejects.toThrow(/ephemeral/);
     expect(called).toBe(false);
+  });
+});
+
+describe("reading a room's record without joining it", () => {
+  /** A replay answer as the rooms service shapes it: a genesis, an agent's
+   *  post, a post marked for the person (SPEC.md §5.7), a file, a phase call,
+   *  and an entry the service could not parse. */
+  function replayOf(creator: string, descriptor: RoomDescriptor) {
+    const env = (payload: unknown, meta?: Record<string, unknown>): Envelope =>
+      ({ v: "0.4.0", id: `e-${Math.random()}`, type: "emit", from: creator, ts: new Date(Date.now() - 5000).toISOString(), payload, ...(meta ? { meta } : {}) }) as unknown as Envelope;
+    return {
+      messages: [
+        { seq: 1, envelope: env({ type: "genesis", descriptor }) },
+        { seq: 2, envelope: env({ type: "say", body: "for the agents", channel: "main" }, { audience: "agent" }) },
+        { seq: 3, envelope: env({ type: "say", body: "for the person", channel: "main" }, { audience: "person" }) },
+        { seq: 4, envelope: env({ type: "artifact", name: "brief.md", ref: "mesh:rooms:x/drive/brief.md", version: "1", digest: "sha256:00", size: 3 }) },
+        { seq: 5, envelope: env({ type: "phase", pattern: "review" }) },
+        { seq: 6, envelope: null },
+      ],
+      next_seq: 7,
+      done: true,
+    };
+  }
+
+  it("asks the rooms service once, sends nothing to the room, and answers as history() does", async () => {
+    const { makeHost } = makeBus();
+    const host = makeHost();
+    const room = await Room.openDurable(host, { name: "launch" });
+    const answer = replayOf(host.agentId, room.descriptor);
+    const calls: Array<{ subject: string; payload: unknown }> = [];
+    host.serviceRequest = async (subject, payload) => {
+      calls.push({ subject, payload });
+      return subject === RoomsServiceSubjects.REPLAY ? answer : {};
+    };
+    const joined = await room.history({ from_seq: 1, limit: 50 });
+
+    calls.length = 0;
+    const sent: string[] = [];
+    const heard: string[] = [];
+    const publish = host.publish.bind(host);
+    const subscribe = host.subscribe.bind(host);
+    host.publish = (subject, data) => { sent.push(subject); publish(subject, data); };
+    host.subscribe = (subject, cb) => { heard.push(subject); return subscribe(subject, cb); };
+    const read = await Room.readHistory(host, room.descriptor, { from_seq: 1, limit: 50 });
+
+    // One replay, with the descriptor that admits it; no credential, no join.
+    expect(calls).toEqual([{ subject: RoomsServiceSubjects.REPLAY, payload: { descriptor: room.descriptor, from_seq: 1, limit: 50 } }]);
+    expect(sent).toEqual([]);
+    expect(heard).toEqual([]);
+    expect(read).toEqual(joined);
+    expect(read.entries.map((e) => e.seq)).toEqual([1, 2, 3, 4, 5]);
+    expect(read.entries[2]).toMatchObject({ seq: 3, message: null, audience: "person" });
+    expect(read.entries[1]!.message).toMatchObject({ type: "say", body: "for the agents" });
+  });
+
+  it("refuses an ephemeral room and a sealed one before any service call", async () => {
+    const { makeHost } = makeBus();
+    const host = makeHost();
+    let called = false;
+    host.serviceRequest = async () => { called = true; return {}; };
+    const ephemeral = Room.open(host);
+    await expect(Room.readHistory(host, ephemeral.descriptor)).rejects.toThrow(/ephemeral/);
+    const sealed = await Room.openDurable(host, { sealed: true });
+    called = false;
+    await expect(Room.readHistory(host, sealed.descriptor)).rejects.toThrow(/sealed/);
+    expect(called).toBe(false);
+  });
+
+  it("names the rooms service's page", () => {
+    expect(ROOM_HISTORY_PAGE).toBe(200);
   });
 });

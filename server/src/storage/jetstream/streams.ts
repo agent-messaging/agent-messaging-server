@@ -44,6 +44,12 @@ const rawConfig = new WeakMap<StreamState, Record<string, unknown>>();
 
 const isNotFound = (err: unknown) => /not found/i.test(err instanceof Error ? err.message : String(err));
 
+/** How long a read's consumer stays on the stream when the read's own removal
+ *  never reaches the server (the connection dropped, the process stopped).
+ *  JetStream does not remove a consumer while a fetch is waiting on it, so
+ *  this bounds only what is left behind. */
+const READ_CONSUMER_LEFTOVER_MS = 10_000;
+
 function stateOf(info: StreamInfo, repairs: string[]): StreamState {
   const st = (info.state ?? {}) as Partial<StreamInfo["state"]>;
   const firstTs = st.first_ts ? new Date(st.first_ts) : null;
@@ -135,24 +141,43 @@ export class JetStreamStream implements StreamStore {
   }
 
   async *readFrom(seq: number, opts: ReadFromOptions): AsyncIterable<StreamMessage> {
-    // An ordered consumer from `seq`, fetched once: what the rooms service's
-    // replay and dossier did before. JetStream holds a fetch open until its
-    // batch is full or it expires, so a fetch of more than the stream holds
-    // waited out the whole expiry: every room with fewer entries than its
-    // history asked for took three seconds (AgentMesh dev, 2026-12-14). What
-    // the stream holds now bounds the batch, so the fetch ends with its last
-    // message, and a read from past the end asks for nothing. A missing stream
-    // throws here at once, as the fetch did.
+    // One consumer from `seq`, fetched once, as the rooms service's replay and
+    // dossier always read. JetStream holds a fetch open until its batch is
+    // full or it expires, so a fetch of more than the stream holds waited out
+    // the whole expiry: every room with fewer entries than its history asked
+    // for took three seconds (AgentMesh dev, 2026-12-14). What the stream
+    // holds now bounds the batch, so the fetch ends with its last message, and
+    // a read from past the end asks for nothing. A missing stream throws here
+    // at once, as the fetch did.
     const jsm = await this.access.manager();
     const { state } = await jsm.streams.info(this.name);
     if (state.messages === 0 || seq > state.last_seq) return;
-    const consumer = await this.access.js.consumers.get(this.name, { opt_start_seq: seq } as never);
-    const batch = await consumer.fetch({ max_messages: Math.min(opts.max, state.last_seq - seq + 1), expires: opts.waitMs });
-    for await (const m of batch) {
-      yield messageOf(m);
-      // Nothing after it now: done, rather than waiting for a removed message
-      // (or one aged out before `seq`) that the bound above still counted.
-      if (m.info.pending === 0) break;
+    // The consumer is made here rather than as nats.js's ordered consumer,
+    // which stays on the stream for five minutes after its fetch (and ignores
+    // a shorter inactivity threshold when it starts at a sequence): every
+    // re-read of a room's history left one more behind (twelve reads, twelve
+    // consumers, AgentMesh dev, 2026-12-15). The settings are the ordered
+    // consumer's, and the read removes it when it ends, however it ends.
+    const ci = await jsm.consumers.add(this.name, {
+      deliver_policy: DeliverPolicy.StartSequence,
+      opt_start_seq: seq,
+      ack_policy: AckPolicy.None,
+      max_deliver: 1,
+      mem_storage: true,
+      num_replicas: 1,
+      inactive_threshold: READ_CONSUMER_LEFTOVER_MS * 1_000_000, // ns
+    });
+    try {
+      const consumer = this.access.js.consumers.getPullConsumerFor(ci);
+      const batch = await consumer.fetch({ max_messages: Math.min(opts.max, state.last_seq - seq + 1), expires: opts.waitMs });
+      for await (const m of batch) {
+        yield messageOf(m);
+        // Nothing after it now: done, rather than waiting for a removed message
+        // (or one aged out before `seq`) that the bound above still counted.
+        if (m.info.pending === 0) break;
+      }
+    } finally {
+      await jsm.consumers.delete(this.name, ci.name).catch(() => undefined);
     }
   }
 

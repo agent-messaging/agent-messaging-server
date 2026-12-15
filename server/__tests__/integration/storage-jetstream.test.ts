@@ -351,6 +351,75 @@ describe("streams on JetStream", () => {
     await rec.destroy();
   });
 
+  // Each read made a consumer that stayed on the stream for five minutes
+  // after it (nats.js gives an ordered consumer that inactivity threshold), so
+  // every re-read of a room's history added one: on AgentMesh dev, 2026-12-15,
+  // twelve reads left twelve consumers behind. A read removes its consumer
+  // when it ends, however it ends.
+  it("leaves no consumer behind, however a read ends", async (ctx) => {
+    if (!server) return ctx.skip();
+    const rec = storageOf(js, server.nc).streams("rooms_<room>").member("room-clean");
+    await rec.create({ subjects: ["mesh.aclroom.room-clean.>"], maxMsgs: 1000, maxBytes: 1024 * 1024, discard: "new" });
+    for (let i = 1; i <= 30; i++) server.nc.publish("mesh.aclroom.room-clean.say", enc(`m${i}`));
+    await server.nc.flush();
+    await wait(100);
+    await rec.removeMessage(10);
+    const consumers = async (): Promise<number> => {
+      let n = 0;
+      for await (const _ of await jsm.consumers.list("rooms_room-clean")) n++;
+      return n;
+    };
+    const read = async (from: number, max: number, stopAfter = Infinity): Promise<string[]> => {
+      const got: string[] = [];
+      for await (const m of rec.readFrom(from, { max, waitMs: 3000 })) {
+        got.push(`${m.seq}`);
+        if (got.length >= stopAfter) break;
+      }
+      return got;
+    };
+    expect(await consumers()).toBe(0);
+    for (let i = 0; i < 60; i++) {
+      const from = 1 + (i % 35);
+      const got = await read(from, i % 3 === 0 ? 200 : 5, i % 7 === 0 ? 2 : Infinity);
+      // The entries are exactly what they were before the change.
+      const want = Array.from({ length: 30 }, (_, k) => k + 1).filter((s) => s !== 10 && s >= from);
+      const asked = i % 3 === 0 ? 200 : 5;
+      const shown = want.slice(0, Math.min(asked, i % 7 === 0 ? 2 : Infinity));
+      expect(got).toEqual(shown.map(String));
+    }
+    // A read from a stream that is not there throws, and leaves nothing either.
+    const gone = storageOf(js, server.nc).streams("rooms_<room>").member("room-missing");
+    await expect((async () => { for await (const _ of gone.readFrom(1, { max: 10, waitMs: 1000 })) void _; })()).rejects.toThrow();
+    // At once: nothing is left to age out.
+    expect(await consumers()).toBe(0);
+    await rec.destroy();
+  });
+
+  // The read removes its consumer; should the removal never arrive (the
+  // connection dropped, the process stopped), the consumer goes on its own
+  // within seconds rather than the five minutes it had.
+  it("gives a read's consumer a short life of its own, in memory", async (ctx) => {
+    if (!server) return ctx.skip();
+    const rec = storageOf(js, server.nc).streams("rooms_<room>").member("room-short");
+    await rec.create({ subjects: ["mesh.aclroom.room-short.>"], maxMsgs: 100, maxBytes: 1024 * 1024, discard: "new" });
+    for (let i = 1; i <= 3; i++) server.nc.publish("mesh.aclroom.room-short.say", enc(`m${i}`));
+    await server.nc.flush();
+    await wait(100);
+    const it = rec.readFrom(2, { max: 200, waitMs: 3000 })[Symbol.asyncIterator]();
+    expect((await it.next()).value?.seq).toBe(2);
+    const during: Array<{ inactive: number; memory: boolean; durable: string | undefined }> = [];
+    for await (const ci of await jsm.consumers.list("rooms_room-short")) {
+      during.push({ inactive: ci.config.inactive_threshold ?? 0, memory: ci.config.mem_storage === true, durable: ci.config.durable_name });
+    }
+    expect(during).toEqual([{ inactive: 10_000 * 1_000_000, memory: true, durable: undefined }]);
+    expect((await it.next()).value?.seq).toBe(3);
+    expect((await it.next()).done).toBe(true);
+    let left = 0;
+    for await (const _ of await jsm.consumers.list("rooms_room-short")) left++;
+    expect(left).toBe(0);
+    await rec.destroy();
+  });
+
   it("keeps a durable consumer's place, redelivers what was not acknowledged, and reports its state", async (ctx) => {
     if (!server) return ctx.skip();
     const C = `U${"C".repeat(55)}`;

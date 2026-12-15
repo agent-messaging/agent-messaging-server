@@ -770,6 +770,55 @@ const ROOM_MESSAGE_TYPES = new Set([
 
 const EXPEL_SEVERITIES = new Set<string>(["timeout", "conduct", "safety"]);
 
+/** The most entries one read of a room's record answers with: the rooms
+ *  service's page (`mesh.rooms.replay`). A read that asks for more gets this
+ *  many, `done: false`, and the `next_seq` to read on from. */
+export const ROOM_HISTORY_PAGE = 200;
+
+/** One batch of a room's record, as `history()` and `readHistory()` answer. */
+export interface RoomHistoryPage {
+  entries: RecordEntry[];
+  next_seq: number;
+  done: boolean;
+}
+
+/** Read one batch of the record and turn each message into an entry: what
+ *  `history()` always did, shared with the read that does not join. `phase`
+ *  hears each phase call (a joined room folds it into its state); `open`
+ *  unseals a message (a joined sealed room holds the key). */
+async function readRecord(
+  host: RoomHost,
+  descriptor: RoomDescriptor,
+  opts: { from_seq?: number; limit?: number } | undefined,
+  room: {
+    phase?: (payload: RoomMessage & { type: "phase" }, env: Envelope) => void;
+    open?: (payload: RoomMessage) => RoomMessage;
+  },
+): Promise<RoomHistoryPage> {
+  const resp = (await host.serviceRequest(RoomsServiceSubjects.REPLAY, {
+    descriptor,
+    from_seq: opts?.from_seq,
+    limit: opts?.limit,
+  })) as { messages: Array<{ seq: number; envelope: Envelope | null }>; next_seq: number; done: boolean };
+  const entries: RecordEntry[] = [];
+  for (const m of resp.messages ?? []) {
+    if (!m.envelope) continue;
+    const payload = m.envelope.payload as RoomMessage;
+    const valid = payload && typeof payload === "object" && ROOM_MESSAGE_TYPES.has(payload.type);
+    if (valid && payload.type === "phase") room.phase?.(payload, m.envelope);
+    // SPEC.md §5.7: a replayed post marked for the person is never handed
+    // over as the room's conversation, exactly as at live delivery.
+    const forPerson = valid && payload.type === "say" && audienceOf(m.envelope) !== "agent";
+    entries.push({
+      seq: m.seq,
+      message: valid && !forPerson ? (room.open ? room.open(payload) : payload) : null,
+      ...(forPerson ? { audience: "person" as const } : {}),
+      envelope: m.envelope,
+    });
+  }
+  return { entries, next_seq: resp.next_seq, done: resp.done };
+}
+
 export class Room {
   readonly descriptor: RoomDescriptor;
   private host: RoomHost;
@@ -1299,43 +1348,43 @@ export class Room {
     }
   }
 
-  /** One batch of the room's record, from `from_seq` (default 1: the genesis).
-   *  Late joiners and returning members replay the same way — the record IS
-   *  the history. */
-  async history(opts?: { from_seq?: number; limit?: number }): Promise<{
-    entries: RecordEntry[];
-    next_seq: number;
-    done: boolean;
-  }> {
+  /** One batch of the room's record, from `from_seq` (default 1: the genesis),
+   *  at most ROOM_HISTORY_PAGE entries. Late joiners and returning members
+   *  replay the same way — the record IS the history. */
+  async history(opts?: { from_seq?: number; limit?: number }): Promise<RoomHistoryPage> {
     this.requireDurable();
-    const resp = (await this.host.serviceRequest(RoomsServiceSubjects.REPLAY, {
-      descriptor: this.descriptor,
-      from_seq: opts?.from_seq,
-      limit: opts?.limit,
-    })) as { messages: Array<{ seq: number; envelope: Envelope | null }>; next_seq: number; done: boolean };
-    const entries: RecordEntry[] = [];
-    for (const m of resp.messages ?? []) {
-      if (!m.envelope) continue;
-      const payload = m.envelope.payload as RoomMessage;
-      const valid = payload && typeof payload === "object" && ROOM_MESSAGE_TYPES.has(payload.type);
+    return readRecord(this.host, this.descriptor, opts, {
       // Replay carries the phase too, which is what makes a late joiner's
       // answer to "what is this room doing" the same as everyone else's.
       // Timestamp-ordered, so replaying an old batch after the live tail has
       // already moved the room cannot walk it backwards.
-      if (valid && payload.type === "phase") {
-        this.applyPhase(payload, m.envelope.from, Date.parse(m.envelope.ts) || 0);
-      }
-      // SPEC.md §5.7: a replayed post marked for the person is never handed
-      // over as the room's conversation, exactly as at live delivery.
-      const forPerson = valid && payload.type === "say" && audienceOf(m.envelope) !== "agent";
-      entries.push({
-        seq: m.seq,
-        message: valid && !forPerson ? this.unsealIfNeeded(payload) : null,
-        ...(forPerson ? { audience: "person" as const } : {}),
-        envelope: m.envelope,
-      });
+      phase: (payload, env) => this.applyPhase(payload, env.from, Date.parse(env.ts) || 0),
+      open: (payload) => this.unsealIfNeeded(payload),
+    });
+  }
+
+  /**
+   * One batch of a durable room's record, read with its descriptor alone,
+   * without joining the room: no scoped credential, no connection, and no
+   * `join` posted to the record. The rooms service answers a member exactly
+   * as it answers `history()` (it admits the read by the descriptor and the
+   * caller's membership), and the entries are the same. For a member that
+   * only reads, such as a page showing a room's backscroll; join to take
+   * part or to hear it live. A sealed room's record is read by a member
+   * holding its key, so a sealed descriptor is refused here.
+   */
+  static async readHistory(
+    host: RoomHost,
+    descriptor: RoomDescriptor,
+    opts?: { from_seq?: number; limit?: number },
+  ): Promise<RoomHistoryPage> {
+    if (!descriptor.record.startsWith("mesh:rooms:")) {
+      throw new Error("this room is ephemeral: it has no record or drive");
     }
-    return { entries, next_seq: resp.next_seq, done: resp.done };
+    if (descriptor.privacy === "sealed") {
+      throw new Error("a sealed room's record is read by a member holding its key: join the room to read it");
+    }
+    return readRecord(host, descriptor, opts, {});
   }
 
   /** The full record, batched under the hood. */

@@ -242,7 +242,8 @@ export interface StreamStore {
   /** One message by sequence. Throws when there is none at that sequence. */
   read(seq: number): Promise<StreamMessage>;
   /** Up to `max` messages from sequence `seq` on, as the stream holds them
-   *  now: fewer, or none, without waiting. */
+   *  now: fewer, or none, without waiting. A read leaves nothing behind on
+   *  the broker once it ends, however it ends. */
   readFrom(seq: number, opts: ReadFromOptions): AsyncIterable<StreamMessage>;
   /** Remove one message. */
   removeMessage(seq: number): Promise<void>;
