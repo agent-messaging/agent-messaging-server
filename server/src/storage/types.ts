@@ -217,7 +217,9 @@ export interface StreamSpec {
 export interface ReadFromOptions {
   /** At most this many messages. */
   max: number;
-  /** Stop waiting for more after this long (at least a second on JetStream). */
+  /** The longest the read may take (at least a second on JetStream). Every
+   *  binding answers with what the stream holds now and never waits for
+   *  more to arrive; this only bounds a slow broker. */
   waitMs: number;
 }
 
@@ -239,7 +241,8 @@ export interface StreamStore {
   append(subject: string, data: Uint8Array, opts?: { msgId?: string }): Promise<number>;
   /** One message by sequence. Throws when there is none at that sequence. */
   read(seq: number): Promise<StreamMessage>;
-  /** Up to `max` messages from sequence `seq` on. */
+  /** Up to `max` messages from sequence `seq` on, as the stream holds them
+   *  now: fewer, or none, without waiting. */
   readFrom(seq: number, opts: ReadFromOptions): AsyncIterable<StreamMessage>;
   /** Remove one message. */
   removeMessage(seq: number): Promise<void>;
