@@ -313,6 +313,44 @@ describe("streams on JetStream", () => {
     expect(await rec.info()).toBeNull();
   });
 
+  // A room's history asks for up to 100 or 200 entries with a three-second
+  // wait. JetStream held such a read open until the batch was full, so every
+  // room holding fewer entries than asked for took the whole three seconds
+  // (AgentMesh dev, 2026-12-14: 3.05 s a read). The record is already
+  // written: the read answers with what it holds now, as on Postgres.
+  it("answers at once with what the stream holds, fewer than asked for, past a gap, or none", async (ctx) => {
+    if (!server) return ctx.skip();
+    const rec = storageOf(js, server.nc).streams("rooms_<room>").member("room-quick");
+    await rec.create({ subjects: ["mesh.aclroom.room-quick.>"], maxMsgs: 100, maxBytes: 1024 * 1024, discard: "new" });
+    for (let i = 1; i <= 5; i++) server.nc.publish("mesh.aclroom.room-quick.say", enc(`m${i}`));
+    await server.nc.flush();
+    await wait(100);
+    const read = async (from: number, max: number): Promise<{ got: string[]; ms: number }> => {
+      const t0 = Date.now();
+      const got: string[] = [];
+      for await (const m of rec.readFrom(from, { max, waitMs: 3000 })) got.push(`${m.seq}:${new TextDecoder().decode(m.data)}`);
+      return { got, ms: Date.now() - t0 };
+    };
+    const short = await read(1, 200);
+    expect(short.got).toEqual(["1:m1", "2:m2", "3:m3", "4:m4", "5:m5"]);
+    expect(short.ms).toBeLessThan(1000);
+    // A batch smaller than what is there still stops at the batch.
+    expect((await read(2, 2)).got).toEqual(["2:m2", "3:m3"]);
+    // A removed entry in the middle is not waited for either.
+    await rec.removeMessage(3);
+    const gap = await read(2, 200);
+    expect(gap.got).toEqual(["2:m2", "4:m4", "5:m5"]);
+    expect(gap.ms).toBeLessThan(1000);
+    // Past the end: nothing, at once (the Next app reads from there after each live message).
+    const past = await read(6, 200);
+    expect(past.got).toEqual([]);
+    expect(past.ms).toBeLessThan(1000);
+    // What is appended after a read is there for the next one.
+    await rec.append("mesh.aclroom.room-quick.say", enc("m6"));
+    expect((await read(6, 200)).got).toEqual(["6:m6"]);
+    await rec.destroy();
+  });
+
   it("keeps a durable consumer's place, redelivers what was not acknowledged, and reports its state", async (ctx) => {
     if (!server) return ctx.skip();
     const C = `U${"C".repeat(55)}`;

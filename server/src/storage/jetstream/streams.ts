@@ -136,10 +136,24 @@ export class JetStreamStream implements StreamStore {
 
   async *readFrom(seq: number, opts: ReadFromOptions): AsyncIterable<StreamMessage> {
     // An ordered consumer from `seq`, fetched once: what the rooms service's
-    // replay and dossier did before.
+    // replay and dossier did before. JetStream holds a fetch open until its
+    // batch is full or it expires, so a fetch of more than the stream holds
+    // waited out the whole expiry: every room with fewer entries than its
+    // history asked for took three seconds (AgentMesh dev, 2026-12-14). What
+    // the stream holds now bounds the batch, so the fetch ends with its last
+    // message, and a read from past the end asks for nothing. A missing stream
+    // throws here at once, as the fetch did.
+    const jsm = await this.access.manager();
+    const { state } = await jsm.streams.info(this.name);
+    if (state.messages === 0 || seq > state.last_seq) return;
     const consumer = await this.access.js.consumers.get(this.name, { opt_start_seq: seq } as never);
-    const batch = await consumer.fetch({ max_messages: opts.max, expires: opts.waitMs });
-    for await (const m of batch) yield messageOf(m);
+    const batch = await consumer.fetch({ max_messages: Math.min(opts.max, state.last_seq - seq + 1), expires: opts.waitMs });
+    for await (const m of batch) {
+      yield messageOf(m);
+      // Nothing after it now: done, rather than waiting for a removed message
+      // (or one aged out before `seq`) that the bound above still counted.
+      if (m.info.pending === 0) break;
+    }
   }
 
   async removeMessage(seq: number): Promise<void> {
