@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.70.4 (2026-12-15)
+
+- **Coming back to a room without joining it again.**
+  `joinRoom(descriptor, { announce: false })` (and `Room.join` and
+  `Room.joinAcl` with the same option) subscribes to the room as before and
+  posts no `join`. It is for a member the room's record already shows
+  present: it opened the room, or joined and has not left or been expelled
+  since, and is coming back on a new connection. Agent-presence is the fold
+  of `join` and `leave` over the record (EXT-5 §8), so a second `join` from a
+  member already present changed nothing in it and only grew the record. A
+  web gateway that makes its connection again every few idle minutes wrote
+  one each time: on AgentMesh dev, 2026-12-15, 203 of the 285 entries of one
+  work room were joins from its two people's seats. An acl room's scoped
+  credential is asked for either way, so admission is checked as before. A
+  member that is not present must join with the default, which is
+  unchanged.
+
 ## 0.70.3 (2026-12-15)
 
 - **Reading a room's record without joining it.**

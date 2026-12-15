@@ -532,6 +532,17 @@ export interface JoinRoomOptions {
    *  form a host persisted from `room.roomKeyB64` (e.g. rejoin after
    *  restart). */
   roomKey?: Uint8Array | string;
+  /** Post the signed `join` (default true). `false` subscribes without
+   *  posting one, for a member the room's record already shows present: it
+   *  opened the room, or joined and has not left or been expelled since, and
+   *  is coming back on a new connection. Agent-presence is the fold of `join`
+   *  and `leave` over the record (EXT-5 §8), so a second `join` from a member
+   *  already present changes nothing in it and only grows the record; a host
+   *  that connects again often (a web gateway, a node that restarts) wrote one
+   *  on every connection. A member that is not present must join with the
+   *  default, or the room never learns it arrived. An acl room's scoped
+   *  credential is asked for either way, so admission is checked as before. */
+  announce?: boolean;
 }
 
 /** @internal What a Room needs from its hosting agent. Supplied by AgentMesh;
@@ -1124,7 +1135,7 @@ export class Room {
 
   /** Join an acl room from its descriptor/token: get a scoped credential (the
    *  service refuses if not admitted), open the room-scoped connection, post
-   *  `join`. */
+   *  `join` (unless `announce: false`, for a member already present). */
   static async joinAcl(
     host: RoomHost,
     descriptorOrToken: RoomDescriptor | string,
@@ -1139,7 +1150,9 @@ export class Room {
     room.roster.add(host.agentId);
     await room.openAclTransport();
     room.listen();
-    room.post({ type: "join", member: host.agentId, handle: opts?.handle, operator: opts?.operator });
+    if (opts?.announce !== false) {
+      room.post({ type: "join", member: host.agentId, handle: opts?.handle, operator: opts?.operator });
+    }
     return room;
   }
 
@@ -1173,7 +1186,8 @@ export class Room {
   }
 
   /** Join an existing room from its descriptor or token: verify the creator's
-   *  signature, subscribe, post `join`. */
+   *  signature, subscribe, post `join` (unless `announce: false`, for a
+   *  member already present). */
   static join(
     host: RoomHost,
     descriptorOrToken: RoomDescriptor | string,
@@ -1210,12 +1224,14 @@ export class Room {
     }
     room.roster.add(host.agentId);
     room.listen();
-    room.post({
-      type: "join",
-      member: host.agentId,
-      handle: opts?.handle,
-      operator: opts?.operator,
-    });
+    if (opts?.announce !== false) {
+      room.post({
+        type: "join",
+        member: host.agentId,
+        handle: opts?.handle,
+        operator: opts?.operator,
+      });
+    }
     return room;
   }
 
