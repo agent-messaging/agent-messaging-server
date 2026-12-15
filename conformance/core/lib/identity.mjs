@@ -20,15 +20,23 @@
 // an HTTP server on this machine serving OpenID metadata, a key set and a
 // SPIFFE bundle, signing with ES256. The server under test must be able to
 // reach it: IDENTITY_ISSUER_LISTEN sets where it listens (default
-// 127.0.0.1:0) and IDENTITY_ISSUER_BASE the address the server should use
-// (default http://<listen address>). A server that accepts only https://
-// issuers needs IDENTITY_ISSUER_BASE to name an https:// front for it, or a
-// test setting that lets it fetch from a plain http:// test issuer.
+// 127.0.0.1:0; port 0 is a free port the operating system gives) and
+// IDENTITY_ISSUER_BASE the address the server should use (default
+// http://<listen host>:<port it listens on>). A {port} in IDENTITY_ISSUER_BASE
+// is replaced with the port it listens on, so a test can listen on
+// 0.0.0.0:0 and name itself to the server as http://issuer.test:{port}.
+// With IDENTITY_ISSUER_PORTS_FILE set, an issuer on port 0 passes over every
+// port listed in that file and adds its own, so the issuers of one run never
+// share an address (the server keeps an issuer's keys by its address). A
+// server that accepts only https:// issuers needs IDENTITY_ISSUER_BASE to name
+// an https:// front for it, or a test setting that lets it fetch from a plain
+// http:// test issuer.
 //
 // The tests write trust records through the admin API (MESH_ADMIN_TOKEN_FILE,
 // MESH_ADMIN_URL): POST /admin/v1/tenants/:tenant/trust adds one, and each
 // test makes a fresh tenant and deletes it afterwards.
 import http from "node:http";
+import { appendFileSync, readFileSync } from "node:fs";
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign, createHmac } from "node:crypto";
 import { nkeys } from "../../peering/lib/mesh.mjs";
 
@@ -182,7 +190,7 @@ export class LocalIssuer {
   async start() {
     const listen = process.env.IDENTITY_ISSUER_LISTEN ?? "127.0.0.1:0";
     const [host, port] = [listen.slice(0, listen.lastIndexOf(":")), Number(listen.slice(listen.lastIndexOf(":") + 1))];
-    this.server = http.createServer((req, res) => {
+    const handler = (req, res) => {
       const send = (o) => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(o)); };
       if (req.url === "/.well-known/openid-configuration" || req.url === "/.well-known/oauth-authorization-server") {
         return send({ issuer: this.base, jwks_uri: `${this.base}/jwks.json`, token_endpoint: `${this.base}/token` });
@@ -190,10 +198,27 @@ export class LocalIssuer {
       if (req.url === "/jwks.json") return send({ keys: [{ ...this.key.jwk, kid: this.kid, alg: "ES256", use: "sig" }] });
       if (req.url === "/bundle") return send({ keys: [{ ...this.svidKey.jwk, kid: this.svidKid, use: "jwt-svid" }], spiffe_refresh_hint: 60 });
       res.writeHead(404); res.end();
-    });
-    await new Promise((ok) => this.server.listen(port, host, ok));
-    const addr = this.server.address();
-    this.base = (process.env.IDENTITY_ISSUER_BASE ?? `http://${host}:${addr.port}`).replace(/\/$/, "");
+    };
+    const portsFile = process.env.IDENTITY_ISSUER_PORTS_FILE;
+    let used = new Set();
+    try { if (portsFile) used = new Set(readFileSync(portsFile, "utf8").split(/\s+/).filter(Boolean).map(Number)); } catch { /* no issuer yet */ }
+    // A port an earlier issuer had is held while the next one is asked for,
+    // so the operating system gives a different one.
+    const passedOver = [];
+    try {
+      for (;;) {
+        const server = http.createServer(handler);
+        await new Promise((ok, no) => { server.once("error", no); server.listen(port, host, () => { server.off("error", no); ok(); }); });
+        if (port !== 0 || !used.has(server.address().port)) { this.server = server; break; }
+        passedOver.push(server);
+      }
+    } finally {
+      for (const s of passedOver) s.close();
+    }
+    const bound = this.server.address().port;
+    if (portsFile) appendFileSync(portsFile, `${bound}\n`);
+    const base = process.env.IDENTITY_ISSUER_BASE;
+    this.base = (base ? base.replaceAll("{port}", String(bound)) : `http://${host}:${bound}`).replace(/\/$/, "");
     return this;
   }
   close() { this.server?.close(); }

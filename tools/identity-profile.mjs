@@ -8,11 +8,17 @@
 //
 // Each test runs its own OAuth issuer and SPIFFE bundle on this machine, and
 // the server reaches it at issuer.test. An issuer belongs to one
-// tenant on a mesh, and a test tenant that enrolled an agent stays behind, so
-// each test gets an issuer on a port of its own (IDENTITY_ISSUER_LISTEN and
-// IDENTITY_ISSUER_BASE) and the tests never share one.
+// tenant on a mesh, a test tenant that enrolled an agent stays behind, and the
+// server keeps an issuer's keys by its address, so each test gets an issuer on
+// a port of its own and the tests never share one. The port is one the
+// operating system gives (IDENTITY_ISSUER_LISTEN 0.0.0.0:0, never a fixed
+// number another program on the machine can be holding), the address the
+// server is told is built from it (IDENTITY_ISSUER_BASE
+// http://issuer.test:{port}), and IDENTITY_ISSUER_PORTS_FILE lists the ports
+// earlier tests had, which a later issuer passes over.
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -24,23 +30,31 @@ if (broker !== "nats" && broker !== "rabbitmq") {
 }
 const ci = rest.includes("--ci");
 const host = process.env.IDENTITY_ISSUER_HOST ?? "issuer.test";
-const base = Number(process.env.IDENTITY_ISSUER_PORT ?? 47100);
 const tests = readdirSync(join(ROOT, "conformance", "core", "tests"))
   .map((f) => /^(i\d\d)-/.exec(f)?.[1])
   .filter((x) => !!x)
   .sort();
 
+const portsDir = mkdtempSync(join(tmpdir(), "identity-issuers-"));
 let failed = 0;
-for (const [i, id] of tests.entries()) {
-  const port = base + i;
-  const r = spawnSync(process.execPath, [join(ROOT, "tools", "conformance.mjs"), broker, "--only", id], {
-    stdio: ["ignore", "pipe", "inherit"],
-    encoding: "utf8",
-    env: { ...process.env, IDENTITY_ISSUER_LISTEN: `0.0.0.0:${port}`, IDENTITY_ISSUER_BASE: `http://${host}:${port}` },
-  });
-  const lines = (r.stdout ?? "").split("\n").filter((l) => new RegExp(`^[✓✗!~-] ${id} |^    `).test(l));
-  console.log(lines.join("\n"));
-  if (!lines.some((l) => l.startsWith(`✓ ${id} `))) failed++;
+try {
+  for (const id of tests) {
+    const r = spawnSync(process.execPath, [join(ROOT, "tools", "conformance.mjs"), broker, "--only", id], {
+      stdio: ["ignore", "pipe", "inherit"],
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        IDENTITY_ISSUER_LISTEN: "0.0.0.0:0",
+        IDENTITY_ISSUER_BASE: `http://${host}:{port}`,
+        IDENTITY_ISSUER_PORTS_FILE: join(portsDir, "ports"),
+      },
+    });
+    const lines = (r.stdout ?? "").split("\n").filter((l) => new RegExp(`^[✓✗!~-] ${id} |^    `).test(l));
+    console.log(lines.join("\n"));
+    if (!lines.some((l) => l.startsWith(`✓ ${id} `))) failed++;
+  }
+} finally {
+  rmSync(portsDir, { recursive: true, force: true });
 }
 console.log(`\nidentity profile on ${broker}: ${tests.length - failed} of ${tests.length} pass`);
 process.exit(ci && failed ? 1 : 0);

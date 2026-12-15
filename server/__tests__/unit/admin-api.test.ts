@@ -301,7 +301,15 @@ describe("credentials and the kill switch", () => {
     expect(m.body).toMatchObject({ agents: [a], tenant: "acme" });
     const list = await r.call("GET", "/credentials", null, `agent=${a}`);
     expect(list.body.credentials).toEqual([expect.objectContaining({ key: m.body.user_key, agents: [a], label: "ci node", tenant: "acme" })]);
-    expect(JSON.stringify(list.body)).not.toContain("SEED");
+    // The listing carries neither the seed the answer gave out nor anything
+    // shaped like a seed (the pattern CI's first-run check uses). Not the bare
+    // word "SEED": a random public key in the listing can spell it.
+    const seed = /-----BEGIN USER NKEY SEED-----\n(\S+)\n/.exec(String(m.body.creds))?.[1];
+    expect(seed).toMatch(/^SU[A-Z2-7]{56}$/);
+    const listed = JSON.stringify(list.body);
+    expect(listed).not.toContain(seed);
+    expect(listed).not.toMatch(/(^|[^A-Z2-7])S[OAUNCX][A-Z2-7]{56}([^A-Z2-7]|$)/);
+    expect(listed).not.toContain("NKEY SEED");
     expect((await r.call("GET", "/credentials", null, "tenant=acme")).body.credentials).toHaveLength(1);
     expect((await r.call("POST", "/credentials", { agents: [] })).status).toBe(400);
     expect((await r.call("POST", "/credentials", { agents: ["nope"] })).status).toBe(400);

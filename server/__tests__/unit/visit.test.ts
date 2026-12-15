@@ -3,7 +3,7 @@
  * the pass it mints, the sweep that removes a finished visitor's mailbox, and
  * the registry's answer for a visitor's key.
  */
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { nkeys } from "nats";
 import { canonicalJSON } from "../../src/sdk.js";
 import {
@@ -18,6 +18,14 @@ const SELF = "https://mesh-b.example";
 const HOME = "https://mesh-a.example";
 const NAMING = "https://naming.example";
 const HANDLE = "tz.alice@example.com";
+
+// One fixed moment for every reading of the clock in this file: the test's,
+// the door's, and nats-jwt's, which stamps a pass's iat with its own reading
+// after the door has worked out exp. With the real clock, a second that ticks
+// between those two readings makes a one-hour pass look 3599 seconds long.
+const NOW = Date.UTC(2026, 0, 15, 12, 0, 0, 999);
+beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"], now: NOW }); });
+afterEach(() => { vi.useRealTimers(); });
 
 const REGISTRAR = nkeys.createAccount();
 const account = nkeys.createAccount();
